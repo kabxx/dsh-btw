@@ -140,6 +140,29 @@ export const styles = String.raw`
   font-size: inherit;
   line-height: inherit;
 }
+/* Contain offscreen settled BTW history turns and settled Markdown blocks.
+   BTW renders compact Markdown outside ChatView's MarkdownDelegateProvider,
+   so there are no wide-table breakouts, sticky code banners, or fence slots here. */
+@supports (content-visibility: auto) and (overflow-clip-margin: 1px) {
+  .dsh-btw-turn[data-btw-turn-settled='true'] {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 360px;
+    overflow-clip-margin: 3em;
+  }
+  .dsh-btw-markdown[data-btw-render-settled='true'] [data-markdown-variant='compact'] > :is(p, h1, h2, h3, h4, h5, h6, .katex-display, blockquote, ul, ol),
+  .dsh-btw-markdown[data-btw-render-settled='true'] [data-markdown-variant='compact'] > section[data-footnotes] > ol {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
+    overflow-clip-margin: 3em;
+  }
+}
+@supports (content-visibility: auto) and (overflow-clip-margin: 1px) and selector(:has(*)) {
+  .dsh-btw-markdown[data-btw-render-settled='true'] [data-markdown-variant='compact'] > div[class]:has(> table) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
+    overflow-clip-margin: 2em;
+  }
+}
 .dsh-btw-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .dsh-btw-pane {
   box-sizing: border-box;
@@ -209,6 +232,7 @@ export const styles = String.raw`
   .dsh-btw-row > svg { grid-column: 2; grid-row: 1 / 3; }
 }
 .dsh-btw-thread { padding: 14px 12px; }
+.dsh-btw-thread-content { min-width: 0; }
 .dsh-btw-turn { display: flex; min-width: 0; flex-direction: column; align-items: stretch; gap: 12px; }
 .dsh-btw-turn + .dsh-btw-turn { margin-top: 16px; }
 .dsh-btw-message-user { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; min-width: 0; }
@@ -538,6 +562,22 @@ function isRunning(status) {
   return status === 'generating' || status === 'running' || status === 'streaming' || status === 'pending';
 }
 
+export function watchCard(controller, sessionId, id, { onDetail, onError }) {
+  let current;
+  return controller.watchThread(sessionId, id, event => {
+    if (event.kind === 'snapshot') {
+      if (event.detail.id !== id || event.detail.sessionId !== sessionId) {
+        onError?.(new Error('BTW card stream returned a different thread'));
+        return;
+      }
+    } else if (!current) {
+      throw new Error('BTW thread stream did not send a snapshot');
+    }
+    current = applyThreadEvent(current, event);
+    onDetail(current);
+  }, error => onError?.(error));
+}
+
 export function watchDetail(controller, sessionId, id, { onDetail, onContext, onError }) {
   let current;
   let contextRequest;
@@ -685,8 +725,87 @@ function turnStatus(status) {
 
 function acceptDetail(previous, next) {
   if (!next || !Array.isArray(next.turns)) return previous;
-  if (previous && next.version < previous.version) return previous;
+  if (previous && next.version <= previous.version) return previous;
   return next;
+}
+
+export const styleId = 'dsh-btw-styles';
+
+export function mountStyles(doc = globalThis.document) {
+  if (!doc?.head || typeof doc.createElement !== 'function') return () => {};
+  const existing = doc.getElementById?.(styleId);
+  existing?.parentNode?.removeChild(existing);
+  const node = doc.createElement('style');
+  node.id = styleId;
+  node.textContent = styles;
+  doc.head.appendChild(node);
+  return () => {
+    if (node.parentNode) node.parentNode.removeChild(node);
+  };
+}
+
+export function markdownContainmentProps(running) {
+  return running ? {} : { 'data-btw-render-settled': 'true' };
+}
+
+export function turnContainmentProps(latest, running) {
+  return latest || running ? {} : { 'data-btw-turn-settled': 'true' };
+}
+
+export function sameUsageAuditProps(prev, next) {
+  if (prev.contextSample !== next.contextSample
+    || prev.performanceUsage !== next.performanceUsage
+    || prev.t !== next.t
+    || prev.language !== next.language) return false;
+  if (prev.turns === next.turns) return true;
+  let i = 0;
+  let j = 0;
+  while (true) {
+    while (i < prev.turns.length && isRunning(prev.turns[i].status)) i += 1;
+    while (j < next.turns.length && isRunning(next.turns[j].status)) j += 1;
+    if (i === prev.turns.length || j === next.turns.length) {
+      return i === prev.turns.length && j === next.turns.length;
+    }
+    if (prev.turns[i] !== next.turns[j]) return false;
+    i += 1;
+    j += 1;
+  }
+}
+
+export function createThreadScrollFollower(nearBottom = alwaysNearBottom) {
+  let following = true;
+  let lastScrollTop = 0;
+  return {
+    get following() { return following; },
+    pin(node) {
+      following = true;
+      if (!node) return;
+      const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
+      node.scrollTop = maxTop;
+      lastScrollTop = node.scrollTop;
+    },
+    sync(node) {
+      if (!node || node.clientHeight <= 0) return;
+      const maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
+      if (!following) {
+        if (maxTop <= 1) {
+          following = true;
+          lastScrollTop = node.scrollTop;
+        }
+        return;
+      }
+      if (Math.abs(node.scrollTop - maxTop) > 1) node.scrollTop = maxTop;
+      lastScrollTop = node.scrollTop;
+    },
+    onScroll(node) {
+      if (!node) return following;
+      const top = node.scrollTop;
+      const moved = Math.abs(top - lastScrollTop) > 0.5;
+      lastScrollTop = top;
+      if (moved) following = node.scrollHeight - top - node.clientHeight <= nearBottom;
+      return following;
+    },
+  };
 }
 
 function formatTime(value, language) {
@@ -793,9 +912,10 @@ function restartSpinner(event) {
 
 export function createViews(React) {
   const {
-    Fragment, createElement: h, useCallback, useEffect, useId, useLayoutEffect,
+    Fragment, createElement: h, memo: reactMemo, useCallback, useEffect, useId, useLayoutEffect,
     useMemo, useRef, useState, useSyncExternalStore,
   } = React;
+  const memo = typeof reactMemo === 'function' ? reactMemo : component => component;
 
   function useSnapshot(controller) {
     const { subscribe, getSnapshot } = useMemo(() => controller ? {
@@ -866,24 +986,26 @@ export function createViews(React) {
         detail && h('span', { className: 'dsh-btw-reply-status-detail' }, detail)));
   }
 
-  function Markdown({ text, running, renderFactorySlot }) {
-    const fallback = h('div', { className: 'dsh-btw-plain' }, text);
-    return renderFactorySlot?.('conversation.chat.reasoning.content', { text, running }, { fallback }) ?? fallback;
-  }
+  const Markdown = memo(function Markdown({ text, running, renderFactorySlot }) {
+    const fallback = useMemo(() => h('div', { className: 'dsh-btw-plain' }, text), [text]);
+    const content = renderFactorySlot?.('conversation.chat.reasoning.content', { text, running }, { fallback }) ?? fallback;
+    return h('div', { className: 'dsh-btw-markdown', ...markdownContainmentProps(running) }, content);
+  });
 
-  function UserMessage({ turn, t, language, renderFactorySlot, actionsReveal }) {
-    const text = turn.question;
-    const fallback = h('div', { className: 'dsh-btw-plain dsh-btw-user-fallback' }, text);
+  const UserMessage = memo(function UserMessage({ question, createdAt, t, language, renderFactorySlot, actionsReveal }) {
+    const text = question;
+    const content = useMemo(() => ({ text, attachments: emptyContent, extraBlocks: emptyContent }), [text]);
+    const fallback = useMemo(() => h('div', { className: 'dsh-btw-plain dsh-btw-user-fallback' }, text), [text]);
     const bubble = renderFactorySlot?.('conversation.chat.user.content', {
-      content: { text, attachments: emptyContent, extraBlocks: emptyContent },
+      content,
       loadImage: noImage, facts: emptyRecord, interactive: false,
     }, { fallback }) ?? fallback;
     return h('div', { className: 'dsh-btw-message-user', role: 'group', 'aria-label': t('userMessage'),
       'data-btw-actions-reveal': actionsReveal }, bubble,
       h('div', { className: 'dsh-btw-message-actions' },
-        h(Time, { value: turn.createdAt, language, message: true }),
+        h(Time, { value: createdAt, language, message: true }),
         h(CopyMessage, { text, t })));
-  }
+  });
 
   function CopyMessage({ text, t }) {
     const [result, setResult] = useState('');
@@ -909,7 +1031,7 @@ export function createViews(React) {
       result && h('span', { className: 'dsh-btw-sr', role: 'status' }, t(result)));
   }
 
-  function ReplyActions({ turn, t, language, performanceUsage }) {
+  const ReplyActions = memo(function ReplyActions({ turn, t, language, performanceUsage }) {
     const [open, setOpen] = useState(false);
     const trigger = useRef(null);
     const id = useId();
@@ -944,9 +1066,9 @@ export function createViews(React) {
     enabled && open && h('div', { id, className: 'dsh-btw-turn-usage-panel' },
       h('dl', { className: 'dsh-btw-stat-details' }, rows.map(([title, value]) => h(Fragment, { key: title },
         h('dt', null, title), h('dd', null, value))))));
-  }
+  });
 
-  function Reply({ turn, t, renderFactorySlot, inline = false, language, performanceUsage, streamFailed = false, overflowNotice }) {
+  const Reply = memo(function Reply({ turn, t, renderFactorySlot, inline = false, language, performanceUsage, streamFailed = false, overflowNotice }) {
     const running = !turn || isRunning(turn.status);
     const text = turn?.reply ?? '';
     const state = turnStatus(turn?.status);
@@ -970,9 +1092,9 @@ export function createViews(React) {
         detail: t(inline ? 'outputLimitInlineHint' : 'outputLimitHint') }),
       turn?.saveError && h(ReplyStatus, { title: t('archiveWriteFailed') }),
       !inline && !running && text && h(ReplyActions, { turn, t, language, performanceUsage }));
-  }
+  });
 
-  function DockCard({ detail, controller, sessionId, t, renderFactorySlot }) {
+  const DockCard = memo(function DockCard({ detail, controller, sessionId, t, renderFactorySlot }) {
     const [expanded, setExpanded] = useState(true);
     const [liveDetail, setLiveDetail] = useState(detail);
     const [failed, setFailed] = useState(false);
@@ -983,7 +1105,7 @@ export function createViews(React) {
     const current = acceptDetail(liveDetail, detail.version > liveDetail.version ? detail : null);
     const firstTurn = current.turns[0];
     const running = isRunning(firstTurn?.status);
-    const watching = running || Boolean(firstTurn?.saveError);
+    const watching = expanded && (running || Boolean(firstTurn?.saveError));
 
     useEffect(() => {
       if (!watching) return undefined;
@@ -991,11 +1113,14 @@ export function createViews(React) {
       let close;
       setFailed(false);
       try {
-        close = controller.watch(sessionId, id, next => {
-          if (mounted && next?.sessionId === sessionId && next.id === id) {
+        close = watchCard(controller, sessionId, id, {
+          onDetail(next) {
+            if (!mounted) return;
+            setFailed(false);
             setLiveDetail(previous => acceptDetail(previous, next));
-          }
-        }, () => { if (mounted) setFailed(true); });
+          },
+          onError() { if (mounted) setFailed(true); },
+        });
       } catch { setFailed(true); }
       return () => { mounted = false; close?.(); };
     }, [controller, id, retry, watching, sessionId]);
@@ -1019,7 +1144,7 @@ export function createViews(React) {
         firstTurn && h(Reply, { turn: firstTurn, t, renderFactorySlot, inline: true, streamFailed: failed }),
         (running || firstTurn?.saveError) && failed && h(Feedback, { text: t('streamFailed'), t, inline: true, error: true,
           onRetry: () => setRetry(value => value + 1) }))));
-  }
+  });
 
   function Dock({ controller, sessionId, t, renderFactorySlot }) {
     const snapshot = useSnapshot(controller);
@@ -1028,7 +1153,6 @@ export function createViews(React) {
     const notice = snapshot.notice?.[sessionId];
     if (!sessionId || (!card && !notice)) return null;
     return h('div', { className: 'dsh-btw-dock' },
-      h('style', null, styles),
       notice && h(Feedback, { text: t(notice), t, error: true }),
       card && h(DockCard, { key: card.id, detail: card, controller, sessionId, t, renderFactorySlot }));
   }
@@ -1106,27 +1230,43 @@ export function createViews(React) {
     return { detail, context, failure, synchronized: loaded?.revision === revision && !failure };
   }
 
-  function Thread({ detail, renderFactorySlot, t, language, scrollRef, followRef, streamFailed, performanceUsage, overflowNotice }) {
+  const ThreadTurn = memo(function ThreadTurn({ turn, latest, renderFactorySlot, t, language, performanceUsage, streamFailed, overflowNotice }) {
+    const running = !turn || isRunning(turn.status);
+    return h('div', { className: 'dsh-btw-turn', ...turnContainmentProps(latest, running) },
+      h(UserMessage, { question: turn.question, createdAt: turn.createdAt, t, language, renderFactorySlot,
+        actionsReveal: latest ? 'always' : 'hover' }),
+      h('div', { className: 'dsh-btw-message-assistant', role: 'group', 'aria-label': t('assistantMessage'),
+        'data-btw-actions-reveal': latest && turn.status === 'completed' && turn.reply.trim() ? 'always' : 'hover' },
+      h(Reply, { turn, renderFactorySlot, t, language, performanceUsage, streamFailed, overflowNotice })));
+  });
+
+  const Thread = memo(function Thread({ turns, renderFactorySlot, t, language, scrollRef, follower, streamFailed, performanceUsage, overflowNotice }) {
+    const contentRef = useRef(null);
+    useLayoutEffect(() => {
+      follower.sync(scrollRef.current);
+    }, [turns, follower, scrollRef]);
     useLayoutEffect(() => {
       const thread = scrollRef.current;
-      if (thread && followRef.current) thread.scrollTop = thread.scrollHeight;
-    }, [detail, followRef, scrollRef]);
+      const content = contentRef.current;
+      if (typeof ResizeObserver === 'undefined' || !thread || !content) return undefined;
+      const observer = new ResizeObserver(() => {
+        follower.sync(thread);
+      });
+      observer.observe(thread);
+      observer.observe(content);
+      return () => observer.disconnect();
+    }, [follower, scrollRef]);
     return h('div', {
       className: 'dsh-btw-thread', ref: scrollRef, role: 'region', 'aria-label': t('history'), tabIndex: 0,
-      onScroll: event => {
-        const node = event.currentTarget;
-        followRef.current = node.scrollHeight - node.scrollTop - node.clientHeight <= alwaysNearBottom;
-      },
-    }, detail.turns.map((turn, index) => {
-      const latest = index === detail.turns.length - 1;
-      return h('div', { className: 'dsh-btw-turn', key: index },
-        h(UserMessage, { turn, t, language, renderFactorySlot, actionsReveal: latest ? 'always' : 'hover' }),
-        h('div', { className: 'dsh-btw-message-assistant', role: 'group', 'aria-label': t('assistantMessage'),
-          'data-btw-actions-reveal': latest && turn.status === 'completed' && turn.reply.trim() ? 'always' : 'hover' },
-        h(Reply, { turn, renderFactorySlot, t, language, performanceUsage, streamFailed: streamFailed && latest,
-          overflowNotice: latest ? overflowNotice : undefined })));
-    }));
-  }
+      onScroll: event => { follower.onScroll(event.currentTarget); },
+    }, h('div', { className: 'dsh-btw-thread-content', ref: contentRef }, turns.map((turn, index) => {
+      const latest = index === turns.length - 1;
+      return h(ThreadTurn, {
+        key: index, turn, latest, renderFactorySlot, t, language, performanceUsage,
+        streamFailed: streamFailed && latest, overflowNotice: latest ? overflowNotice : undefined,
+      });
+    })));
+  });
 
   function useDictation(locked, controller, insert) {
     const active = useRef(null);
@@ -1231,9 +1371,15 @@ export function createViews(React) {
     return { toggle, phase, cancel };
   }
 
-  function Composer({ controller, sessionId, id, t, busy, overflowed, overflowNotice,
-    dictationAvailable, speechMounted, speechSettings, draftState }) {
-    const { text: draft, saving, error } = draftState;
+  function Composer({ controller, sessionId, id, t, busy, turnCount, onFollowBottom, overflowed, overflowNotice,
+    dictationAvailable, speechMounted, speechSettings }) {
+    const readDraft = useCallback(() => controller.getDraft(sessionId, id), [controller, sessionId, id]);
+    const draftState = useSyncExternalStore(controller.subscribeDrafts, readDraft, readDraft);
+    const { text: draft, saving, error, receipt } = draftState;
+    const turnCountRef = useRef(turnCount);
+    turnCountRef.current = turnCount;
+    const followBottomRef = useRef(onFollowBottom);
+    followBottomRef.current = onFollowBottom;
     const [micHelp, setMicHelp] = useState('');
     const [retainedTranscript, setRetainedTranscript] = useState('');
     const input = useRef(null);
@@ -1242,11 +1388,17 @@ export function createViews(React) {
     const pendingTranscript = useRef(null);
     const selectionAfterInsert = useRef(null);
     const live = useRef(false);
+    const submitScope = useRef(0);
     const inputId = useId();
     useEffect(() => {
+      const scope = submitScope.current + 1;
+      submitScope.current = scope;
       live.current = true;
-      return () => { live.current = false; };
-    }, []);
+      return () => {
+        live.current = false;
+        submitScope.current += 1;
+      };
+    }, [sessionId, id]);
 
     function insertSpeech(text, selection) {
       const node = input.current;
@@ -1278,7 +1430,8 @@ export function createViews(React) {
       if (dictationAvailable) setMicHelp(current => current === 'micSetup' ? '' : current);
     }, [dictationAvailable]);
     const dictating = ['micRequesting', 'micRecording', 'micTranscribing'].includes(dictation.phase);
-    const sendBlocked = locked || busy || saving || dictating || !draft.trim();
+    const waitingTurn = (receipt?.turnIndex ?? -1) >= turnCount;
+    const sendBlocked = locked || busy || waitingTurn || saving || dictating || !draft.trim();
 
     const resize = useCallback(() => {
       if (globalThis.CSS?.supports('field-sizing', 'content')) return;
@@ -1313,7 +1466,11 @@ export function createViews(React) {
     function submit(event) {
       event.preventDefault();
       if (sendBlocked || composition.blocksSubmit(event)) return;
-      void controller.submitDraft(sessionId, id).catch(() => {});
+      const scope = submitScope.current;
+      void controller.submitDraft(sessionId, id).then(accepted => {
+        if (!live.current || submitScope.current !== scope || !accepted || accepted.turnIndex < turnCountRef.current - 1) return;
+        followBottomRef.current();
+      }, () => {});
     }
 
     function keyDown(event) {
@@ -1444,7 +1601,7 @@ export function createViews(React) {
         h('dt', null, title), h('dd', null, value))))));
   }
 
-  function UsageAudit({ turns, contextSample, performanceUsage, t, language }) {
+  const UsageAudit = memo(function UsageAudit({ turns, contextSample, performanceUsage, t, language }) {
     const group = useId();
     const compact = performanceUsage === 'compact';
     const settled = turns.filter(turn => !isRunning(turn.status));
@@ -1504,26 +1661,16 @@ export function createViews(React) {
           [t('auditContextInput'), `${number.format(context.used)} tok`],
           [t('auditContextWindow'), `${number.format(context.contextWindow)} tok`],
         ] }));
-  }
+  }, sameUsageAuditProps);
 
   function Chat({ controller, sessionId, id, t, renderFactorySlot, language, dictationAvailable, speechMounted, speechSettings, performanceUsage, pane, onBack }) {
     const [revision, setRevision] = useState(0);
-    const reload = () => setRevision(value => value + 1);
+    const reload = useCallback(() => setRevision(value => value + 1), []);
     const { detail, context, failure, synchronized } = useDetail({ controller, sessionId, id, revision });
-    const readDraft = useCallback(() => controller.getDraft(sessionId, id), [controller, sessionId, id]);
-    const draftState = useSyncExternalStore(controller.subscribeDrafts, readDraft, readDraft);
-    const appliedReceipt = useRef(null);
     const heading = useRef(null);
     const scroll = useRef(null);
-    const follow = useRef(true);
-    useEffect(() => {
-      const { receipt } = draftState;
-      if (!receipt || !detail || appliedReceipt.current === receipt) return;
-      appliedReceipt.current = receipt;
-      if (receipt.turnIndex < detail.turns.length - 1) return;
-      follow.current = true;
-      if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
-    }, [draftState.receipt, detail]);
+    const [follower] = useState(createThreadScrollFollower);
+    const followBottom = useCallback(() => { follower.pin(scroll.current); }, [follower]);
     useLayoutEffect(() => { if (!pane.restored) heading.current?.focus({ preventScroll: true }); }, [pane]);
     const question = detail?.question ?? t('title');
     const last = detail?.turns.at(-1);
@@ -1535,37 +1682,37 @@ export function createViews(React) {
         h('h2', { className: 'dsh-btw-bar-title', ref: heading, tabIndex: -1, title: question }, question)),
       failure && h(Feedback, { text: t(failure), t, error: true, onRetry: reload }),
       !detail ? !failure && h('div', { className: 'dsh-btw-list' }, h(LoadingNote, { t })) : h(Fragment, null,
-        h(Thread, { detail, renderFactorySlot, t, language, scrollRef: scroll, followRef: follow, performanceUsage,
+        h(Thread, { turns: detail.turns, renderFactorySlot, t, language, scrollRef: scroll, follower, performanceUsage,
           streamFailed: failure === 'streamFailed', overflowNotice }),
         h('div', { className: 'dsh-btw-reply-dock' },
           h(Composer, { controller, sessionId, id, t,
-            busy: !synchronized || isRunning(last?.status) || (draftState.receipt?.turnIndex ?? -1) >= detail.turns.length,
-            overflowed, overflowNotice, dictationAvailable, speechMounted, speechSettings, draftState }),
+            busy: !synchronized || isRunning(last?.status), turnCount: detail.turns.length, onFollowBottom: followBottom,
+            overflowed, overflowNotice, dictationAvailable, speechMounted, speechSettings }),
           h(UsageAudit, { turns: detail.turns, contextSample: context, performanceUsage, t, language }))));
   }
 
-  function OpenPane({ controller, sessionId, t, renderFactorySlot, pane, dictationAvailable, speechMounted, speechSettings, language, listRevision, performanceUsage, navigate }) {
+  const OpenPane = memo(function OpenPane({ controller, sessionId, t, renderFactorySlot, pane, dictationAvailable, speechMounted, speechSettings, language, listRevision, performanceUsage, navigate }) {
     const id = pane.id;
+    const onBack = useCallback(() => navigate(null), [navigate]);
     return h('section', { className: 'dsh-btw-pane', 'aria-label': t('title'), lang: language },
-      h('style', null, styles),
       id ? h(Chat, {
         key: id, controller, sessionId, id, pane,
         t, renderFactorySlot, language, dictationAvailable, speechMounted, speechSettings, performanceUsage,
-        onBack: () => navigate(null),
+        onBack,
       }) : h(List, { key: pane.listOpenedAt, controller, sessionId, t, language,
         focusId: pane.restored ? undefined : pane.focusId, listRevision, onOpen: navigate }));
-  }
+  });
 
   function Pane({ controller, sessionId, t, renderFactorySlot, language, useTabInfo }) {
     const { tab } = useTabInfo();
     const snapshot = useSnapshot(controller);
+    const navigate = useCallback(id => controller.navigate(sessionId, tab.id, id), [controller, sessionId, tab.id]);
     const pane = snapshot.panes.get(sessionId)?.get(tab.id);
     if (!pane || snapshot.sessionId !== sessionId) return null;
     return h(OpenPane, {
-      key: tab.id, controller, sessionId, t, renderFactorySlot, language, pane,
-      navigate: id => controller.navigate(sessionId, tab.id, id),
+      key: tab.id, controller, sessionId, t, renderFactorySlot, language, pane, navigate,
       dictationAvailable: snapshot.dictationAvailable, speechMounted: snapshot.speechMounted,
-      speechSettings: snapshot.speechSettings, listRevision: snapshot.listRevision, performanceUsage: snapshot.performanceUsage,
+      speechSettings: snapshot.speechSettings, listRevision: pane.id ? 0 : snapshot.listRevision, performanceUsage: snapshot.performanceUsage,
     });
   }
 

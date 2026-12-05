@@ -1,5 +1,5 @@
 import { PACKAGE_NAME, TYPERT_REMOTE } from '../shared/wire.js'
-import { createViews } from './views.js'
+import { createViews, mountStyles } from './views.js'
 import en from '../../locale/en.json' with { type: 'json' }
 import zh from '../../locale/zh.json' with { type: 'json' }
 
@@ -276,15 +276,17 @@ export function makeController(ctx) {
     },
     async submitDraft(sessionId, id) {
       const draft = getDraft(sessionId, id)
-      if (disposed || draft.saving || !draft.text.trim()) return
+      if (disposed || draft.saving || !draft.text.trim()) return undefined
       const submissionId = draft.submissionId ?? newSubmissionId()
       publishDraft(sessionId, id, { ...draft, submissionId, saving: true, error: undefined })
       try {
         const receipt = unwrap(await ctx.remote.btw.submitFollowup(sessionId, id, draft.text, submissionId))
+        if (disposed) return undefined
         const current = getDraft(sessionId, id)
         const remaining = current.revision === draft.revision
           ? { text: '', revision: current.revision + 1, submissionId: undefined } : {}
         publishDraft(sessionId, id, { ...current, ...remaining, saving: false, receipt })
+        return receipt
       } catch (error) {
         const messageKey = error?.code === 'btw/context-overflow' ? 'contextOverflow'
           : error?.code === 'btw/generating' ? 'stillGenerating'
@@ -514,6 +516,7 @@ export function observeSpeech(remote, controller) {
 }
 
 function mountFeatures(ctx, React) {
+  ctx.effect(() => mountStyles())
   ctx.effect(() => ctx.locale.register(namespace, { en: en.ui, zh: zh.ui }))
   const t = ctx.locale.bind(namespace)
   const controller = makeController(ctx)

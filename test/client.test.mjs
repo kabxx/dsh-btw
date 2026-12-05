@@ -5,9 +5,747 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { inject, makeController, makeSource, mountClient, observeSpeech } from '../src/client/index.js'
 import { applyThreadEvent, applyReply, parseSessionId, parseTurn } from '../src/shared/wire.js'
-import { contextReading, createCompositionGuard, formatMessageTime, formatTokenCount, isFollowupSubmitKey, orderHistory, summarizeUsage, turnCacheRatio } from '../src/client/views.js'
+import { contextReading, createCompositionGuard, createThreadScrollFollower, createViews, formatMessageTime, formatTokenCount, isFollowupSubmitKey, markdownContainmentProps, mountStyles, orderHistory, sameUsageAuditProps, styleId, styles as btwStyles, summarizeUsage, turnCacheRatio, turnContainmentProps, watchCard } from '../src/client/views.js'
 import zh from '../locale/zh.json' with { type: 'json' }
 import en from '../locale/en.json' with { type: 'json' }
+
+test('offscreen containment targets settled BTW turns, compact blocks, and tables without dead ChatView selectors', () => {
+  assert.deepEqual(markdownContainmentProps(true), {})
+  assert.deepEqual(markdownContainmentProps(false), { 'data-btw-render-settled': 'true' })
+  assert.deepEqual(turnContainmentProps(true, false), {})
+  assert.deepEqual(turnContainmentProps(false, true), {})
+  assert.deepEqual(turnContainmentProps(true, true), {})
+  assert.deepEqual(turnContainmentProps(false, false), { 'data-btw-turn-settled': 'true' })
+
+  assert.match(btwStyles, /@supports \(content-visibility: auto\) and \(overflow-clip-margin: 1px\)/)
+  assert.match(btwStyles, /\.dsh-btw-turn\[data-btw-turn-settled='true'\]\s*\{\s*content-visibility: auto;\s*contain-intrinsic-size: auto 360px;\s*overflow-clip-margin: 3em;\s*\}/)
+  assert.match(btwStyles, /\.dsh-btw-markdown\[data-btw-render-settled='true'\] \[data-markdown-variant='compact'\] > :is\(p, h1, h2, h3, h4, h5, h6, \.katex-display, blockquote, ul, ol\)/)
+  assert.match(btwStyles, /\.dsh-btw-markdown\[data-btw-render-settled='true'\] \[data-markdown-variant='compact'\] > section\[data-footnotes\] > ol/)
+  assert.match(btwStyles, /@supports \(content-visibility: auto\) and \(overflow-clip-margin: 1px\) and selector\(:has\(\*\)\)/)
+  assert.match(btwStyles, /\.dsh-btw-markdown\[data-btw-render-settled='true'\] \[data-markdown-variant='compact'\] > div\[class\]:has\(> table\)\s*\{\s*content-visibility: auto;\s*contain-intrinsic-size: auto 120px;\s*overflow-clip-margin: 2em;\s*\}/)
+  assert.doesNotMatch(btwStyles, /conversation\.chat\.markdown\.fence/)
+  assert.doesNotMatch(btwStyles, /\.md-table-wide/)
+  assert.doesNotMatch(btwStyles, /\.md-code-block/)
+
+  const containmentRules = [...btwStyles.matchAll(/([^{}]+)\{\s*content-visibility: auto;/gu)]
+  assert.equal(containmentRules.length, 3)
+})
+
+test('mountStyles injects one shared head stylesheet and handles overlapping remounts cleanly', () => {
+  const nodes = []
+  const doc = {
+    head: {
+      appendChild(node) {
+        node.parentNode = this
+        nodes.push(node)
+        return node
+      },
+      removeChild(node) {
+        const index = nodes.indexOf(node)
+        if (index !== -1) nodes.splice(index, 1)
+        node.parentNode = null
+        return node
+      },
+    },
+    createElement(tag) { return { tagName: tag, id: '', textContent: '', parentNode: null } },
+    getElementById(id) { return nodes.find(node => node.id === id) ?? null },
+  }
+  const disposeFirst = mountStyles(doc)
+  assert.equal(nodes.length, 1)
+  assert.equal(nodes[0].id, styleId)
+  assert.equal(nodes[0].textContent, btwStyles)
+
+  const disposeSecond = mountStyles(doc)
+  assert.equal(nodes.length, 1)
+  disposeFirst()
+  assert.equal(nodes.length, 1)
+  disposeSecond()
+  assert.equal(nodes.length, 0)
+})
+
+test('thread scroll follower survives content-visibility growth and respects user scroll', () => {
+  const follower = createThreadScrollFollower(42)
+  const scroller = { scrollTop: 0, scrollHeight: 2000, clientHeight: 600 }
+  follower.sync(scroller)
+  assert.equal(scroller.scrollTop, 1400)
+  assert.equal(follower.following, true)
+
+  // Offscreen settled blocks expand after initial pin; a queued scroll event at the old offset must not drop follow.
+  scroller.scrollHeight = 2600
+  assert.equal(follower.onScroll(scroller), true)
+  follower.sync(scroller)
+  assert.equal(scroller.scrollTop, 2000)
+
+  // Fractional DPR clamping within 1px does not churn scrollTop or lose follow.
+  scroller.scrollTop = 1999.2
+  follower.sync(scroller)
+  assert.equal(scroller.scrollTop, 1999.2)
+  assert.equal(follower.onScroll(scroller), true)
+
+  // User scrolls up away from the floor; later growth must not pull them back down.
+  scroller.scrollTop = 1800
+  assert.equal(follower.onScroll(scroller), false)
+  scroller.scrollHeight = 2900
+  follower.sync(scroller)
+  assert.equal(scroller.scrollTop, 1800)
+
+  // User returns near bottom, or explicitly submits a follow-up (pin).
+  scroller.scrollTop = 2270
+  assert.equal(follower.onScroll(scroller), true)
+  scroller.scrollTop = 1200
+  assert.equal(follower.onScroll(scroller), false)
+  follower.pin(scroller)
+  assert.equal(follower.following, true)
+  assert.equal(scroller.scrollTop, 2300)
+
+  // User scrolls to top (scrollTop = 0); partial height growth keeps follow disabled,
+  // collapsing/hiding (clientHeight = 0) keeps follow disabled, and expanding until all
+  // content fits (maxTop <= 1) restores follow so later streaming stays pinned.
+  scroller.scrollHeight = 900
+  scroller.clientHeight = 600
+  scroller.scrollTop = 0
+  assert.equal(follower.onScroll(scroller), false)
+
+  scroller.clientHeight = 700
+  follower.sync(scroller)
+  assert.equal(follower.following, false)
+  assert.equal(scroller.scrollTop, 0)
+
+  scroller.clientHeight = 0
+  scroller.scrollHeight = 0
+  follower.sync(scroller)
+  assert.equal(follower.following, false)
+
+  scroller.scrollHeight = 900
+  scroller.clientHeight = 1000
+  follower.sync(scroller)
+  assert.equal(follower.following, true)
+
+  scroller.scrollHeight = 1250
+  follower.sync(scroller)
+  assert.equal(scroller.scrollTop, 250)
+})
+
+test('sameUsageAuditProps ignores streaming-only turn changes and updates on settled changes', () => {
+  const settled0 = { question: 'q0', reply: 'a0', status: 'completed', createdAt: 1, finishedAt: 2 }
+  const streaming1 = { question: 'q1', reply: 'a', status: 'generating', createdAt: 3 }
+  const streaming2 = { question: 'q1', reply: 'ab', status: 'generating', createdAt: 3 }
+  const settled1 = { question: 'q1', reply: 'ab', status: 'completed', createdAt: 3, finishedAt: 4 }
+  const base = { turns: [settled0, streaming1], contextSample: null, performanceUsage: 'detailed', t: k => k, language: 'en' }
+
+  assert.equal(sameUsageAuditProps(base, { ...base, turns: [settled0, streaming2] }), true)
+  assert.equal(sameUsageAuditProps(base, { ...base, turns: [settled0] }), true)
+  assert.equal(sameUsageAuditProps(base, { ...base, turns: [settled0, settled1] }), false)
+  assert.equal(sameUsageAuditProps(base, { ...base, turns: [{ ...settled0 }, streaming2] }), false)
+  assert.equal(sameUsageAuditProps(base, { ...base, contextSample: { estimatedTokens: 10, contextWindow: 100 } }), false)
+})
+
+function createMiniReact({ memoStats = new Map(), onHostElement } = {}) {
+  const shallowEqual = (left, right) => {
+    if (Object.is(left, right)) return true
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false
+    const leftKeys = Object.keys(left)
+    const rightKeys = Object.keys(right)
+    if (leftKeys.length !== rightKeys.length) return false
+    return leftKeys.every(key => Object.hasOwn(right, key) && Object.is(left[key], right[key]))
+  }
+  const MEMO = Symbol('memo')
+  const FRAGMENT = Symbol('fragment')
+  let nextId = 0
+  const slots = new Map()
+  let activePath = ''
+  let hookIndex = 0
+  let pendingEffects = []
+  let rootRenderer = null
+  const dirtySelf = new Set()
+
+  function hasDirtyDescendant(path) {
+    for (const dirty of dirtySelf) {
+      if (dirty !== path && dirty.startsWith(path) && ['/', '.', '['].includes(dirty[path.length])) return true
+    }
+    return false
+  }
+
+  function useHook(init) {
+    let state = slots.get(activePath)
+    if (!state) {
+      state = { hooks: [] }
+      slots.set(activePath, state)
+    }
+    const index = hookIndex++
+    if (!(index in state.hooks)) state.hooks[index] = init()
+    return { state, index }
+  }
+
+  const React = {
+    Fragment: FRAGMENT,
+    createElement(type, props, ...children) {
+      return { type, props: { ...(props ?? {}), ...(children.length ? { children: children.length === 1 ? children[0] : children } : {}) } }
+    },
+    memo(type, areEqual) { return { $$typeof: MEMO, type, areEqual } },
+    useState(initial) {
+      const path = activePath
+      const { state, index } = useHook(() => typeof initial === 'function' ? initial() : initial)
+      const set = value => {
+        const next = typeof value === 'function' ? value(state.hooks[index]) : value
+        if (Object.is(next, state.hooks[index])) return
+        state.hooks[index] = next
+        dirtySelf.add(path)
+        rootRenderer?.()
+      }
+      return [state.hooks[index], set]
+    },
+    useRef(initial) { return useHook(() => ({ current: initial })).state.hooks[hookIndex - 1] },
+    useId() { return useHook(() => `id-${++nextId}`).state.hooks[hookIndex - 1] },
+    useMemo(factory, deps) {
+      const { state, index } = useHook(() => ({ deps: undefined, value: undefined }))
+      const slot = state.hooks[index]
+      if (!slot.deps || !deps || deps.length !== slot.deps.length || deps.some((value, i) => !Object.is(value, slot.deps[i]))) {
+        slot.deps = deps
+        slot.value = factory()
+      }
+      return slot.value
+    },
+    useCallback(fn, deps) { return React.useMemo(() => fn, deps) },
+    useEffect(fn, deps) {
+      const { state, index } = useHook(() => ({ deps: undefined, cleanup: undefined }))
+      const slot = state.hooks[index]
+      const changed = !slot.deps || !deps || deps.length !== slot.deps.length || deps.some((value, i) => !Object.is(value, slot.deps[i]))
+      if (changed) {
+        slot.deps = deps
+        pendingEffects.push(() => {
+          slot.cleanup?.()
+          slot.cleanup = fn()
+        })
+      }
+    },
+    useLayoutEffect(fn, deps) { React.useEffect(fn, deps) },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const [, bump] = React.useState(0)
+      const snap = getSnapshot()
+      const snapRef = React.useRef(snap)
+      snapRef.current = snap
+      React.useEffect(() => subscribe(() => {
+        const next = getSnapshot()
+        if (!Object.is(next, snapRef.current)) bump(value => value + 1)
+      }), [subscribe])
+      return snap
+    },
+  }
+
+  function renderNode(element, path, parentRendered) {
+    if (element == null || typeof element === 'boolean' || typeof element === 'string' || typeof element === 'number') return element
+    if (Array.isArray(element)) return element.map((child, index) => renderNode(child, `${path}[${index}]`, parentRendered))
+    if (element.type === FRAGMENT) return renderNode(element.props.children, `${path}.f`, parentRendered)
+    if (typeof element.type === 'string') {
+      assert.notEqual(element.type, 'style', 'Dock and Pane should not render inline <style> tags')
+      onHostElement?.(element, path)
+      return { type: element.type, props: element.props, children: renderNode(element.props.children, `${path}.${element.type}`, parentRendered) }
+    }
+    const isMemo = element.type?.$$typeof === MEMO
+    const fn = isMemo ? element.type.type : element.type
+    const keySuffix = element.props?.key !== undefined ? `#${element.props.key}` : ''
+    const nodePath = `${path}/${fn?.name || 'anon'}${keySuffix}`
+    const record = slots.get(`${nodePath}:node`)
+    const selfDirty = dirtySelf.has(nodePath)
+    const childDirty = hasDirtyDescendant(nodePath)
+    const compare = isMemo && typeof element.type.areEqual === 'function' ? element.type.areEqual : shallowEqual
+    const propsChanged = !record || !compare(record.props, element.props)
+    const mustRun = !record || selfDirty || (parentRendered && (!isMemo || propsChanged))
+    if (!mustRun) {
+      if (!childDirty) return record.tree
+      const tree = renderNode(record.rendered, nodePath, false)
+      record.tree = tree
+      return tree
+    }
+    const name = fn?.name || 'anon'
+    memoStats.set(name, (memoStats.get(name) ?? 0) + 1)
+    activePath = nodePath
+    hookIndex = 0
+    const rendered = fn(element.props)
+    const tree = renderNode(rendered, nodePath, true)
+    slots.set(`${nodePath}:node`, { props: element.props, rendered, tree })
+    return tree
+  }
+
+  function mount(renderRoot) {
+    let tree
+    let rootElement
+    const run = (full = false) => {
+      pendingEffects = []
+      if (full || !rootElement) rootElement = renderRoot()
+      tree = renderNode(rootElement, 'root', full || !tree)
+      dirtySelf.clear()
+      const effects = pendingEffects
+      pendingEffects = []
+      for (const effect of effects) effect()
+    }
+    rootRenderer = () => run(false)
+    run(true)
+    return {
+      get tree() { return tree },
+      rerender: () => run(true),
+      unmount() {
+        for (const [key, slot] of slots.entries()) {
+          if (key.endsWith(':node')) continue
+          for (const hook of slot.hooks) hook?.cleanup?.()
+        }
+        slots.clear()
+      },
+    }
+  }
+  return { React, mount, memoStats }
+}
+
+function findNodes(node, predicate) {
+  if (!node || typeof node !== 'object') return []
+  if (Array.isArray(node)) return node.flatMap(child => findNodes(child, predicate))
+  const self = predicate(node) ? [node] : []
+  return [...self, ...findNodes(node.children, predicate)]
+}
+
+test('typing drafts, streaming replies, and unrelated snapshots do not re-render settled BTW turns', async () => {
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  globalThis.document = { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' }
+  try {
+  const { React, mount, memoStats } = createMiniReact()
+  const { Pane } = createViews(React)
+  const ctx = harness()
+  let emitThread
+  ctx.remote.btw.contextCapacity = async () => ({ ok: true, value: { contextWindow: 100000, estimatedTokens: 1000 } })
+  ctx.remote.$stream = ({ open }) => {
+    const controller = new AbortController()
+    open(controller.signal)
+    return {
+      signal: controller.signal,
+      dispose: async () => controller.abort(),
+      [Symbol.asyncIterator]() {
+        let queue = []
+        let waiter
+        emitThread = value => {
+          const item = { value, accept() {} }
+          if (waiter) { const resolve = waiter; waiter = null; resolve({ value: item, done: false }) }
+          else queue.push(item)
+        }
+        return {
+          next() {
+            if (queue.length) return Promise.resolve({ value: queue.shift(), done: false })
+            return new Promise(resolve => { waiter = resolve })
+          },
+        }
+      },
+    }
+  }
+  ctx.remote.btw.watchThread = () => {}
+  ctx.remote.btw.submitCreate = async (_session, question) => ({
+    ok: true,
+    value: { id: 'btw-00000000-0000-0000-0000-000000000002', sessionId: 'main', question, createdAt: 10, updatedAt: 10, version: 1, turns: [{ question, reply: '', status: 'generating', createdAt: 10 }] },
+  })
+  const controller = makeController(ctx)
+  controller.openDetail('main', 'btw-00000000-0000-0000-0000-000000000001')
+  const tab = ctx.sidebarRight.active()
+
+  const markdownCalls = []
+  const userCalls = []
+  const renderFactorySlot = (name, props) => {
+    if (name === 'conversation.chat.reasoning.content') markdownCalls.push({ text: props.text, running: props.running })
+    if (name === 'conversation.chat.user.content') userCalls.push(props.content)
+    return React.createElement('div', { 'data-factory': name }, props.text ?? props.content?.text ?? '')
+  }
+  const useTabInfo = () => ({ tab })
+  const t = key => key
+
+  const mounted = mount(() => React.createElement(Pane, {
+    controller, sessionId: 'main', t, renderFactorySlot, language: 'en', useTabInfo,
+  }))
+
+  const turn0 = { question: 'q0', reply: 'a0 $$x^2$$', status: 'completed', createdAt: 1, finishedAt: 2 }
+  const turn1 = { question: 'q1', reply: 'a1', status: 'generating', createdAt: 3 }
+  emitThread({
+    kind: 'snapshot',
+    detail: { id: 'btw-00000000-0000-0000-0000-000000000001', sessionId: 'main', question: 'q0', createdAt: 1, updatedAt: 3, version: 1, turns: [turn0, turn1] },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(markdownCalls.length, 2)
+  assert.equal(userCalls.length, 2)
+  const beforeTyping = {
+    thread: memoStats.get('Thread') ?? 0,
+    turns: memoStats.get('ThreadTurn') ?? 0,
+    users: userCalls.length,
+    markdown: markdownCalls.length,
+    audit: memoStats.get('UsageAudit') ?? 0,
+  }
+
+  // Typing in the follow-up composer must not re-render Thread, historical turns, or UsageAudit.
+  controller.setDraft('main', 'btw-00000000-0000-0000-0000-000000000001', 'h')
+  controller.setDraft('main', 'btw-00000000-0000-0000-0000-000000000001', 'he')
+  controller.setDraft('main', 'btw-00000000-0000-0000-0000-000000000001', 'hello')
+  assert.equal(memoStats.get('Thread') ?? 0, beforeTyping.thread)
+  assert.equal(memoStats.get('ThreadTurn') ?? 0, beforeTyping.turns)
+  assert.equal(userCalls.length, beforeTyping.users)
+  assert.equal(markdownCalls.length, beforeTyping.markdown)
+  assert.equal(memoStats.get('UsageAudit') ?? 0, beforeTyping.audit)
+
+  // Streaming deltas on turn 1 must only re-render turn 1's Reply/Markdown, never turn 0, any UserMessage, or UsageAudit.
+  emitThread({
+    kind: 'change', version: 2, updatedAt: 4, firstTurn: 2, turns: [],
+    reply: { offset: 2, text: ' + delta', status: 'generating' },
+  })
+  emitThread({
+    kind: 'change', version: 3, updatedAt: 4, firstTurn: 2, turns: [],
+    reply: { offset: 10, text: '2', status: 'generating' },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(memoStats.get('ThreadTurn'), beforeTyping.turns + 2)
+  assert.equal(userCalls.length, beforeTyping.users)
+  assert.equal(markdownCalls.length, beforeTyping.markdown + 2)
+  assert.equal(memoStats.get('UsageAudit'), beforeTyping.audit)
+  assert.deepEqual(markdownCalls.at(-1), { text: 'a1 + delta2', running: true })
+
+  // Completing turn 1 must refresh UsageAudit (and reloaded context) while keeping settled turn 0 untouched.
+  emitThread({
+    kind: 'change', version: 4, updatedAt: 5, firstTurn: 2, turns: [],
+    reply: { offset: 11, text: '', status: 'completed', finishedAt: 5, usage: { inputTokens: 10, outputTokens: 20 } },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(memoStats.get('ThreadTurn'), beforeTyping.turns + 3)
+  assert.equal(userCalls.length, beforeTyping.users)
+  assert.ok(memoStats.get('UsageAudit') > beforeTyping.audit)
+
+  // Verify rendered tree marks turn 0 settled at turn level, but not latest turn 1.
+  const findTurns = node => {
+    if (!node || typeof node !== 'object') return []
+    if (Array.isArray(node)) return node.flatMap(findTurns)
+    const self = node.props?.className === 'dsh-btw-turn' ? [node] : []
+    return [...self, ...findTurns(node.children)]
+  }
+  const turnNodes = findTurns(mounted.tree)
+  assert.equal(turnNodes.length, 2)
+  assert.equal(turnNodes[0].props['data-btw-turn-settled'], 'true')
+  assert.equal(turnNodes[1].props['data-btw-turn-settled'], undefined)
+
+  // Creating or dismissing an inline Dock card must not re-render an open Chat tab.
+  const beforeCard = {
+    openPane: memoStats.get('OpenPane') ?? 0,
+    chat: memoStats.get('Chat') ?? 0,
+    thread: memoStats.get('Thread') ?? 0,
+  }
+  await controller.createCard('main', 'unrelated card')
+  controller.dismiss('main', 'btw-00000000-0000-0000-0000-000000000002')
+  assert.equal(memoStats.get('OpenPane'), beforeCard.openPane)
+  assert.equal(memoStats.get('Chat'), beforeCard.chat)
+  assert.equal(memoStats.get('Thread'), beforeCard.thread)
+  controller.dispose()
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+    if (prevDocument === undefined) delete globalThis.document
+    else globalThis.document = prevDocument
+  }
+})
+
+test('submitting a follow-up in one split pane scrolls only that pane to the bottom', async () => {
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  globalThis.document = { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' }
+  try {
+    const scrollers = new Map()
+    const { React, mount } = createMiniReact({
+      onHostElement(element, path) {
+        if (element.props?.className === 'dsh-btw-thread' && element.props?.ref) {
+          let scroller = scrollers.get(path)
+          if (!scroller) {
+            scroller = { scrollTop: 0, scrollHeight: 1000, clientHeight: 400 }
+            scrollers.set(path, scroller)
+          }
+          element.props.ref.current = scroller
+        }
+      },
+    })
+    const { Pane } = createViews(React)
+    const ctx = harness()
+    const emitters = []
+    ctx.remote.btw.contextCapacity = async () => ({ ok: true, value: { contextWindow: 100000, estimatedTokens: 1000 } })
+    ctx.remote.$stream = ({ open }) => {
+      const abort = new AbortController()
+      open(abort.signal)
+      return {
+        signal: abort.signal,
+        dispose: async () => abort.abort(),
+        [Symbol.asyncIterator]() {
+          const queue = []
+          let waiter
+          const emit = value => {
+            const item = { value, accept() {} }
+            if (waiter) { const resolve = waiter; waiter = null; resolve({ value: item, done: false }) }
+            else queue.push(item)
+          }
+          emitters.push(emit)
+          return {
+            next() {
+              if (abort.signal.aborted) return Promise.resolve({ value: undefined, done: true })
+              if (queue.length) return Promise.resolve({ value: queue.shift(), done: false })
+              return new Promise(resolve => { waiter = resolve })
+            },
+          }
+        },
+      }
+    }
+    ctx.remote.btw.watchThread = () => {}
+    const pendingFollowup = Promise.withResolvers()
+    ctx.remote.btw.submitFollowup = () => pendingFollowup.promise
+
+    const threadId = 'btw-00000000-0000-0000-0000-000000000010'
+    const controller = makeController(ctx)
+    controller.openDetail('main', threadId)
+    const tabA = ctx.sidebarRight.active()
+    ctx.sidebarRight.openTabIn('main', 'kabxx-btw', { paneId: 'right' })
+    const tabB = ctx.sidebarRight.active()
+    controller.navigate('main', tabB.id, threadId)
+    ctx.sidebarRight.openTabIn('main', 'kabxx-btw', { paneId: 'bottom' })
+    const tabC = ctx.sidebarRight.active()
+    controller.navigate('main', tabC.id, threadId)
+
+    const t = key => key
+    const renderFactorySlot = (name, props) => React.createElement('div', { 'data-factory': name }, props.text ?? props.content?.text ?? '')
+    const useTabA = () => ({ tab: tabA })
+    const useTabB = () => ({ tab: tabB })
+    const useTabC = () => ({ tab: tabC })
+
+    const mounted = mount(() => React.createElement(React.Fragment, null,
+      React.createElement(Pane, { key: 'a', controller, sessionId: 'main', t, renderFactorySlot, language: 'en', useTabInfo: useTabA }),
+      React.createElement(Pane, { key: 'b', controller, sessionId: 'main', t, renderFactorySlot, language: 'en', useTabInfo: useTabB }),
+      React.createElement(Pane, { key: 'c', controller, sessionId: 'main', t, renderFactorySlot, language: 'en', useTabInfo: useTabC }),
+    ))
+
+    const initial = {
+      kind: 'snapshot',
+      detail: {
+        id: threadId, sessionId: 'main', question: 'q0', createdAt: 1, updatedAt: 2, version: 1,
+        turns: [{ question: 'q0', reply: 'old answer', status: 'completed', createdAt: 1, finishedAt: 2 }],
+      },
+    }
+    assert.equal(emitters.length, 3)
+    for (const emit of emitters) emit(initial)
+    await new Promise(resolve => setImmediate(resolve))
+
+    const threads = findNodes(mounted.tree, node => node.props?.className === 'dsh-btw-thread')
+    const forms = findNodes(mounted.tree, node => node.props?.className === 'dsh-btw-form')
+    assert.equal(threads.length, 3)
+    assert.equal(forms.length, 3)
+
+    const [scrollerA, scrollerB, scrollerC] = threads.map(node => node.props.ref.current)
+    assert.equal(scrollerA.scrollTop, 600)
+    assert.equal(scrollerB.scrollTop, 600)
+    assert.equal(scrollerC.scrollTop, 600)
+
+    // Scroll pane A and pane B upward to inspect older content; leave pane C following at the bottom.
+    scrollerA.scrollTop = 100
+    threads[0].props.onScroll({ currentTarget: scrollerA })
+    scrollerB.scrollTop = 200
+    threads[1].props.onScroll({ currentTarget: scrollerB })
+
+    // Submit follow-up from pane B only.
+    controller.setDraft('main', threadId, 'new question')
+    const latestForms = findNodes(mounted.tree, node => node.props?.className === 'dsh-btw-form')
+    latestForms[1].props.onSubmit({ preventDefault() {} })
+
+    const newTurn = { question: 'new question', reply: '', status: 'generating', createdAt: 5 }
+    pendingFollowup.resolve({
+      ok: true,
+      value: { id: threadId, sessionId: 'main', updatedAt: 5, version: 2, turnIndex: 1, turn: newTurn },
+    })
+    await new Promise(resolve => setImmediate(resolve))
+
+    // Submitting pane B jumps to bottom; pane A keeps its reading position and disables sending until turn 2 arrives.
+    assert.equal(scrollerB.scrollTop, 600)
+    assert.equal(scrollerA.scrollTop, 100)
+    assert.equal(scrollerC.scrollTop, 600)
+    const sendButtons = findNodes(mounted.tree, node => node.type === 'button' && node.props?.type === 'submit')
+    assert.equal(sendButtons.length, 3)
+    assert.equal(sendButtons[0].props.disabled, true)
+
+    // Once the thread stream delivers the new turn, B and C follow the new height while A stays put.
+    scrollerA.scrollHeight = 1400
+    scrollerB.scrollHeight = 1400
+    scrollerC.scrollHeight = 1400
+    for (const emit of emitters) {
+      emit({ kind: 'change', version: 2, updatedAt: 5, firstTurn: 1, turns: [newTurn] })
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(scrollerA.scrollTop, 100)
+    assert.equal(scrollerB.scrollTop, 1000)
+    assert.equal(scrollerC.scrollTop, 1000)
+
+    mounted.unmount()
+    controller.dispose()
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+    if (prevDocument === undefined) delete globalThis.document
+    else globalThis.document = prevDocument
+  }
+})
+
+test('the inline dock card streams incrementally via watchThread and pauses while collapsed', async () => {
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  globalThis.window = { addEventListener() {}, removeEventListener() {} }
+  globalThis.document = { addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' }
+  try {
+    const { React, mount } = createMiniReact()
+    const { Dock } = createViews(React)
+    const ctx = harness()
+    const streams = []
+    ctx.remote.btw.watch = () => { throw new Error('DockCard must not use full-detail watch()') }
+    ctx.remote.btw.watchThread = () => {}
+    ctx.remote.$stream = ({ open }) => {
+      const abort = new AbortController()
+      open(abort.signal)
+      const queue = []
+      let waiter
+      const entry = {
+        signal: abort.signal,
+        emit(value) {
+          if (abort.signal.aborted) return
+          const item = { value, accept() {} }
+          if (waiter) { const resolve = waiter; waiter = null; resolve({ value: item, done: false }) }
+          else queue.push(item)
+        },
+      }
+      streams.push(entry)
+      return {
+        signal: abort.signal,
+        dispose: async () => {
+          abort.abort()
+          if (waiter) { const resolve = waiter; waiter = null; resolve({ value: undefined, done: true }) }
+        },
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              if (abort.signal.aborted) return Promise.resolve({ value: undefined, done: true })
+              if (queue.length) return Promise.resolve({ value: queue.shift(), done: false })
+              return new Promise(resolve => { waiter = resolve })
+            },
+          }
+        },
+      }
+    }
+
+    const cardId = 'btw-00000000-0000-0000-0000-000000000020'
+    ctx.remote.btw.submitCreate = async (_session, question) => ({
+      ok: true,
+      value: {
+        id: cardId, sessionId: 'main', question, createdAt: 1, updatedAt: 1, version: 1,
+        turns: [{ question, reply: '', status: 'generating', createdAt: 1 }],
+      },
+    })
+    const controller = makeController(ctx)
+    await controller.createCard('main', 'explain math')
+
+    const t = key => key
+    const renderFactorySlot = (name, props) => React.createElement('div', { 'data-factory': name }, props.text ?? '')
+    const mounted = mount(() => React.createElement(Dock, {
+      controller, sessionId: 'main', t, renderFactorySlot,
+    }))
+
+    assert.equal(streams.length, 1)
+    assert.equal(streams[0].signal.aborted, false)
+
+    // Snapshot + incremental deltas update the rendered card without full-text resends.
+    streams[0].emit({
+      kind: 'snapshot',
+      detail: {
+        id: cardId, sessionId: 'main', question: 'explain math', createdAt: 1, updatedAt: 1, version: 1,
+        turns: [{ question: 'explain math', reply: '', status: 'generating', createdAt: 1 }],
+      },
+    })
+    streams[0].emit({
+      kind: 'change', version: 2, updatedAt: 2, firstTurn: 1, turns: [],
+      reply: { offset: 0, text: 'Hello', status: 'generating' },
+    })
+    streams[0].emit({
+      kind: 'change', version: 3, updatedAt: 3, firstTurn: 1, turns: [],
+      reply: { offset: 5, text: ' world', status: 'generating' },
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    const markdownText = () => findNodes(mounted.tree, node => node.props?.['data-factory'] === 'conversation.chat.reasoning.content')[0]?.children
+    assert.equal(markdownText(), 'Hello world')
+
+    // Collapsing aborts the active watchThread stream immediately.
+    const toggleButton = () => findNodes(mounted.tree, node => node.type === 'button' && node.props?.['aria-expanded'] !== undefined)[0]
+    assert.equal(toggleButton().props['aria-expanded'], true)
+    toggleButton().props.onClick()
+    assert.equal(toggleButton().props['aria-expanded'], false)
+    assert.equal(streams[0].signal.aborted, true)
+    assert.equal(streams.length, 1)
+
+    // Re-expanding opens a fresh watchThread stream; catching up to a settled snapshot closes it cleanly.
+    toggleButton().props.onClick()
+    assert.equal(toggleButton().props['aria-expanded'], true)
+    assert.equal(streams.length, 2)
+    assert.equal(streams[1].signal.aborted, false)
+
+    streams[1].emit({
+      kind: 'snapshot',
+      detail: {
+        id: cardId, sessionId: 'main', question: 'explain math', createdAt: 1, updatedAt: 5, version: 5,
+        turns: [{ question: 'explain math', reply: 'Hello world!', status: 'completed', createdAt: 1, finishedAt: 5 }],
+      },
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(markdownText(), 'Hello world!')
+    assert.equal(streams[1].signal.aborted, true)
+
+    // A saveError keeps watching while expanded, pauses when collapsed, and stops once cleared.
+    const card2Id = 'btw-00000000-0000-0000-0000-000000000021'
+    ctx.remote.btw.submitCreate = async (_session, question) => ({
+      ok: true,
+      value: {
+        id: card2Id, sessionId: 'main', question, createdAt: 6, updatedAt: 7, version: 2,
+        turns: [{ question, reply: 'saved?', status: 'completed', createdAt: 6, finishedAt: 7, saveError: 'write-failure' }],
+      },
+    })
+    await controller.createCard('main', 'second card')
+    assert.equal(streams.length, 3)
+    assert.equal(streams[2].signal.aborted, false)
+    streams[2].emit({
+      kind: 'snapshot',
+      detail: {
+        id: card2Id, sessionId: 'main', question: 'second card', createdAt: 6, updatedAt: 7, version: 2,
+        turns: [{ question: 'second card', reply: 'saved?', status: 'completed', createdAt: 6, finishedAt: 7, saveError: 'write-failure' }],
+      },
+    })
+    streams[2].emit({
+      kind: 'change', version: 3, updatedAt: 8, firstTurn: 1, turns: [],
+      reply: { offset: 6, text: '', status: 'completed', finishedAt: 8 },
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(streams[2].signal.aborted, true)
+
+    // watchCard rejects mismatched thread snapshots cleanly.
+    let mismatchError
+    const stopMismatch = watchCard({
+      watchThread: (_s, _id, onNext) => {
+        onNext({ kind: 'snapshot', detail: { id: 'wrong', sessionId: 'main', version: 1, turns: [] } })
+        return () => {}
+      },
+    }, 'main', cardId, { onDetail() { throw new Error('unexpected detail') }, onError(err) { mismatchError = err } })
+    stopMismatch()
+    assert.ok(mismatchError instanceof Error)
+
+    mounted.unmount()
+    controller.dispose()
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+    if (prevDocument === undefined) delete globalThis.document
+    else globalThis.document = prevDocument
+  }
+})
 
 function snapshot(initial) {
   let current = initial
