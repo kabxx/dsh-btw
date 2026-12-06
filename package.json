@@ -1,12 +1,12 @@
 {
   "name": "@kabxx/dsh-btw",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Inline /btw side questions and sidebar follow-ups for DeepSeek Harness.",
   "publishConfig": { "access": "public" },
   "repository": { "type": "git", "url": "https://github.com/kabxx/dsh-btw.git" },
   "bugs": { "url": "https://github.com/kabxx/dsh-btw/issues" },
-  "engines": { "node": ">=24.9.0", "dsh": "0.2.2-rc.5" },
+  "engines": { "node": ">=24.9.0", "dsh": ">=0.2.2-rc.5 <0.3.0-0" },
   "scripts": {
     "build": "node scripts/build-client.mjs",
     "test": "node --test test/*.test.mjs",

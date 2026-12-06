@@ -1,6 +1,6 @@
 # @kabxx/dsh-btw
 
-面向 DeepSeek Harness（`0.2.2-rc.5`）的侧问插件。
+面向 DeepSeek Harness 的侧问插件。
 
 - `/侧问 <问题>` 或 `/btw <question>`：基于当前对话已完成的上下文快照生成文本回答，在输入框上方展开侧问卡片；可通过卡片右上角入口移至右侧栏继续追问。
 - `/侧问` 或 `/btw`：在右侧栏打开当前会话的侧问记录，支持查看单轮与累计 token 用量及上下文窗口占用。「语音输入」插件就绪时，追问框可直接录音识别。
@@ -18,7 +18,7 @@ dsh plugin --profile web add @kabxx/dsh-btw
 
 ## 开发
 
-集成测试依赖本机已安装的 DSH（`0.2.2-rc.5`）。在 DSH 外部终端运行时，需先指定安装目录（以 npm 全局安装为例）：
+集成测试依赖本机已安装的 DSH（`>= 0.2.2-rc.5`）。在 DSH 外部终端运行时，需先指定安装目录（以 npm 全局安装为例）：
 
 ```bash
 export DSH_INSTALL_DIR="$(npm root -g)/@deepseek-ai/dsh"
