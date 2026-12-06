@@ -64,8 +64,18 @@ export function makeController(ctx) {
   let lastCardRequest = 0
   let speechCatalog
   let speechRemote
+  let sessions = ctx.sessions ?? ctx.get?.('sessions')
   let disposed = false
   let closeQueued = false
+
+  function isSubagent(id) {
+    const service = sessions ?? ctx.sessions ?? ctx.get?.('sessions')
+    return service?.subagentAddress?.(id) !== undefined
+  }
+
+  function supportsSession(id) {
+    return !disposed && id !== undefined && session === id && !isSubagent(id)
+  }
 
   function publish(next) {
     if (disposed) return
@@ -125,10 +135,10 @@ export function makeController(ctx) {
   }
 
   function open(sessionId, id) {
-    if (disposed || session !== sessionId) return false
+    if (!supportsSession(sessionId)) return false
     sidebar.openTabIn(sessionId, tabKind)
     const tab = sidebar.active()
-    if (disposed || session !== sessionId || !sidebar.isExpanded() || tab?.kind !== tabKind) return false
+    if (!supportsSession(sessionId) || !sidebar.isExpanded() || tab?.kind !== tabKind) return false
     navigatePane(sessionId, tab.id, id)
     return true
   }
@@ -167,7 +177,7 @@ export function makeController(ctx) {
   }
 
   function restoreCard(sessionId, reconnected = false) {
-    if (disposed || sessionId === undefined || session !== sessionId || snapshot.cards[sessionId]) return
+    if (!supportsSession(sessionId) || snapshot.cards[sessionId]) return
     const id = cardIdFor(sessionId)
     if (!id) return
     const revision = selectionRevision
@@ -308,9 +318,16 @@ export function makeController(ctx) {
         navigatePane(sessionId, tabId, id, pane.id)
       }
     },
+    supportsSession,
+    setSessions(next) { sessions = next },
     restoreCard,
     dismiss: dismissCard,
     async createCard(id, question) {
+      if (!supportsSession(id)) {
+        const error = new Error('Side questions are unavailable in this session')
+        error.code = 'btw/session-unavailable'
+        throw error
+      }
       const submissionId = newSubmissionId()
       const request = ++lastCardRequest
       const detail = unwrap(await ctx.remote.btw.submitCreate(id, question, submissionId))
@@ -406,7 +423,12 @@ export function makeController(ctx) {
       disposeConnection()
       disposeSelection()
       disposeInventory()
-      closeTabs(session)
+      const sessionsToClose = new Set(snapshot.panes.keys())
+      for (const entry of sidebar.openTabs.getSnapshot()) {
+        if (entry.kind === tabKind) sessionsToClose.add(entry.sessionId)
+      }
+      if (session !== undefined) sessionsToClose.add(session)
+      for (const id of sessionsToClose) closeTabs(id)
       for (const controller of activeStreams) controller.abort()
       for (const stream of threadStreams) void stream.dispose()
       listeners.clear()
@@ -420,16 +442,21 @@ export function makeSource(controller, t, icon) {
   const command = 'btw'
   const localizedCommand = '侧问'
   const supportedCommands = new Set([command, localizedCommand])
+  const canUse = session => controller.supportsSession(session?.sessionId)
   const claim = (sessionId, spelling) => ({
     claim: {
       name: command, token: `/${spelling} `, hint: t('commandHint'), attachments: false,
       async submit(args) {
+        if (!controller.supportsSession(sessionId)) {
+          return { kind: 'error', text: t('sidebarUnavailable') }
+        }
         const question = args.trim()
         if (question) {
           try {
             await controller.createCard(sessionId, question)
           } catch (error) {
             switch (error?.code) {
+              case 'btw/session-unavailable': return { kind: 'error', text: t('sidebarUnavailable') }
               case 'btw/session-not-saved': return { kind: 'error', text: t('sessionNotSaved') }
               case 'btw/model-unavailable': return { kind: 'error', text: t('modelUnavailable') }
               case 'btw/save-failed': return { kind: 'error', text: t('saveFailed') }
@@ -445,26 +472,35 @@ export function makeSource(controller, t, icon) {
   })
   return {
     trigger: '/', name: plugin, showGroupTitle: false,
-    async candidates(_session, { query, position }) {
+    async candidates(session, { query, position }) {
+      if (!canUse(session)) return []
       const label = t('commandLabel')
       const search = query.toLowerCase()
       return position === 'leading' && (command.startsWith(search) || label.toLowerCase().startsWith(search))
         ? [{ name: command, label, description: t('commandDescription'), icon }] : []
     },
     onPick({ session, position, candidate }) {
-      if (position === 'leading' && candidate.name === command) {
+      if (position === 'leading' && candidate.name === command && canUse(session)) {
         const preferred = t('commandSpelling')
         return claim(session.sessionId, supportedCommands.has(preferred) ? preferred : command)
+      }
+    },
+    matchSpace(session, token) {
+      const spelling = token.slice(1)
+      if (token.startsWith('/') && supportedCommands.has(spelling) && canUse(session)) {
+        return claim(session.sessionId, spelling)
       }
     },
     async matchClaim(session, token, signal) {
       signal.throwIfAborted()
       const spelling = token.slice(1)
-      if (token.startsWith('/') && supportedCommands.has(spelling)) return claim(session.sessionId, spelling).claim
+      if (token.startsWith('/') && supportedCommands.has(spelling) && canUse(session)) {
+        return claim(session.sessionId, spelling).claim
+      }
     },
     async matchEnter(session, line, signal, envelope) {
       const spelling = /^\/(\S+)/u.exec(line)?.[1]
-      if (!supportedCommands.has(spelling)) return undefined
+      if (!supportedCommands.has(spelling) || !canUse(session)) return undefined
       signal.throwIfAborted()
       if (envelope.attachments) throw new Error(t('textOnly'))
       return claim(session.sessionId, spelling)
@@ -536,6 +572,12 @@ function mountFeatures(ctx, React) {
     name: 'sidebar.right.pane.tab', key: plugin, locale: namespace,
   }, props => React.createElement(Pane, { ...props, controller, t: props.t ?? t }))))
   ctx.effect(() => ctx.inputTriggers.registerSource(makeSource(controller, t, CommandIcon)))
+  ctx.inject(['sessions'], scope => {
+    scope.effect(() => {
+      controller.setSessions(scope.sessions)
+      return () => controller.setSessions(undefined)
+    })
+  })
   ctx.inject(['configForms'], scope => {
     scope.effect(() => {
       const chatSettings = scope.configForms.get('ui-chat')

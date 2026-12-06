@@ -1208,6 +1208,17 @@ test('exact command interception, text-only envelope and independent submit', as
   assert.equal((await picked.claim.submit('')).kind, 'success')
   assert.equal((await source.matchClaim(session, '/侧问', signal)).token, '/侧问 ')
   assert.equal((await source.matchClaim(session, '/btw', signal)).token, '/btw ')
+  const spaceEn = source.matchSpace(session, '/btw')
+  assert.equal(spaceEn instanceof Promise, false)
+  assert.equal(spaceEn.claim.token, '/btw ')
+  assert.equal(spaceEn.claim.hint, zh.ui.commandHint)
+  assert.equal(spaceEn.claim.attachments, false)
+  const spaceZh = source.matchSpace(session, '/侧问')
+  assert.equal(spaceZh.claim.token, '/侧问 ')
+  assert.equal(source.matchSpace(session, '/BTW'), undefined)
+  assert.equal(source.matchSpace(session, '/btw-other'), undefined)
+  assert.equal(source.matchSpace(session, '/goal'), undefined)
+  assert.equal(source.matchSpace(session, 'btw'), undefined)
   const english = makeSource(controller, key => key === 'commandSpelling' ? 'btw' : key, icon)
   assert.equal(english.onPick({ session, position: 'leading', candidate }).claim.token, '/btw ')
   const match = (value, attachments = 0) => source.matchEnter(session, value, signal, { attachments })
@@ -1224,11 +1235,111 @@ test('exact command interception, text-only envelope and independent submit', as
   assert.equal(paneState(controller).id, null)
   assert.equal((await (await match('/btw  继续讨论')).claim.submit('  继续讨论 ')).kind, 'success')
   assert.equal((await (await match('/侧问  再问一句')).claim.submit('  再问一句 ')).kind, 'success')
-  assert.deepEqual(call, [['main', '继续讨论'], ['main', '再问一句']])
+  assert.equal((await spaceEn.claim.submit('空格触发')).kind, 'success')
+  assert.deepEqual(call, [['main', '继续讨论'], ['main', '再问一句'], ['main', '空格触发']])
   assert.equal(controller.getSnapshot().cards.main.id, 'created')
   controller.dismiss('main', 'created')
   assert.deepEqual(controller.getSnapshot().cards, {})
   controller.dispose()
+})
+
+test('embedded sidebar sessions and subagent sessions cannot trigger or leak BTW requests', async () => {
+  const ctx = harness()
+  const subagents = new Set(['sub-main', 'sub-aside'])
+  ctx.sessions = {
+    subagentAddress: id => subagents.has(id) ? { parentSessionId: 'main', childSessionId: id, mode: 'continuable' } : undefined,
+  }
+  const calls = []
+  let getCalls = 0
+  ctx.remote.btw.submitCreate = async (id, question) => {
+    calls.push([id, question])
+    return { ok: true, value: { id: 'created', sessionId: id } }
+  }
+  ctx.remote.btw.get = async () => {
+    getCalls += 1
+    return { ok: true, value: { id: 'remembered', sessionId: 'sub-aside' } }
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const storage = new Map([['dsh.btw.card.sub-aside', 'remembered'], ['dsh.btw.card.sub-main', 'remembered']])
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  } })
+  const controller = makeController(ctx)
+  const source = makeSource(controller, key => zh.ui[key] ?? key)
+  const signal = new AbortController().signal
+  try {
+    // Case A: embedded sidebar conversation (child !== mounted parent).
+    const aside = { sessionId: 'sub-aside' }
+    assert.deepEqual(await source.candidates(aside, { query: '', position: 'leading' }), [])
+    assert.equal(source.onPick({ session: aside, position: 'leading', candidate: { name: 'btw' } }), undefined)
+    assert.equal(source.matchSpace(aside, '/btw'), undefined)
+    assert.equal(source.matchSpace(aside, '/侧问'), undefined)
+    assert.equal(await source.matchClaim(aside, '/btw', signal), undefined)
+    assert.equal(await source.matchEnter(aside, '/btw question', signal, { attachments: 0 }), undefined)
+    assert.equal(await source.matchEnter(aside, '/btw question', signal, { attachments: 1 }), undefined)
+    await assert.rejects(controller.createCard('sub-aside', 'question'), { code: 'btw/session-unavailable' })
+    await controller.restoreCard('sub-aside')
+    assert.equal(controller.openList('sub-aside'), false)
+
+    // Non-subagent session that is not the mounted main session is also rejected.
+    const unmounted = { sessionId: 'other-main' }
+    assert.deepEqual(await source.candidates(unmounted, { query: 'btw', position: 'leading' }), [])
+    assert.equal(source.matchSpace(unmounted, '/btw'), undefined)
+    assert.equal(await source.matchEnter(unmounted, '/btw question', signal, { attachments: 0 }), undefined)
+
+    // Case B: subagent opened in the main column (mounted === subagent, subagentAddress !== undefined).
+    ctx.mounted.set('sub-main')
+    const mainSub = { sessionId: 'sub-main' }
+    assert.deepEqual(await source.candidates(mainSub, { query: '', position: 'leading' }), [])
+    assert.equal(source.onPick({ session: mainSub, position: 'leading', candidate: { name: 'btw' } }), undefined)
+    assert.equal(source.matchSpace(mainSub, '/btw'), undefined)
+    assert.equal(await source.matchClaim(mainSub, '/btw', signal), undefined)
+    assert.equal(await source.matchEnter(mainSub, '/btw question', signal, { attachments: 0 }), undefined)
+    await assert.rejects(controller.createCard('sub-main', 'question'), { code: 'btw/session-unavailable' })
+    await controller.restoreCard('sub-main')
+    assert.equal(controller.openList('sub-main'), false)
+
+    // A claim created while on a supported session must not fire submitCreate once that session is no longer mounted.
+    ctx.mounted.set('main')
+    const { claim } = source.matchSpace({ sessionId: 'main' }, '/btw')
+    ctx.mounted.set(undefined)
+    assert.deepEqual(await claim.submit('stale question'), { kind: 'error', text: zh.ui.sidebarUnavailable })
+
+    assert.deepEqual(calls, [])
+    assert.equal(getCalls, 0)
+    assert.equal(storage.get('dsh.btw.card.sub-aside'), 'remembered')
+  } finally {
+    controller.dispose()
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor)
+    else delete globalThis.localStorage
+  }
+})
+
+test('dispose closes BTW tabs across all adopted sessions even when sidebarRight.mounted is undefined', async () => {
+  const ctx = harness()
+  const { sidebarRight, mounted } = ctx
+  sidebarRight.openTabIn('other', 'files')
+  const controller = makeController(ctx)
+  try {
+    await flush()
+    assert.equal(controller.openDetail('main', 'thread-1'), true)
+    mounted.set('other')
+    assert.equal(controller.openList('other'), true)
+    assert.ok(sidebarRight.tabsIn('main').some(tab => tab.kind === 'kabxx-btw'))
+    assert.ok(sidebarRight.tabsIn('other').some(tab => tab.kind === 'kabxx-btw'))
+
+    // Simulate navigating to the Plugins panel where sidebarRight.mounted becomes undefined.
+    mounted.set(undefined)
+    assert.equal(controller.getSnapshot().sessionId, undefined)
+  } finally {
+    controller.dispose()
+  }
+  assert.equal(sidebarRight.tabsIn('main').some(tab => tab.kind === 'kabxx-btw'), false)
+  assert.equal(sidebarRight.tabsIn('other').some(tab => tab.kind === 'kabxx-btw'), false)
+  assert.deepEqual(sidebarRight.tabsIn('main'), [ctx.files])
+  assert.equal(sidebarRight.tabsIn('other').some(tab => tab.kind === 'files'), true)
 })
 
 test('an unsaved session uses the localized native command error while leaving list access available', async () => {
@@ -1803,6 +1914,9 @@ test('installed Cordis and Gateway let the real plugin caller resolve remote.btw
   ctx.provide('slots', { inject: (_, install) => install(), register: () => dispose })
   ctx.provide('locale', { register: () => dispose, bind: () => key => key })
   ctx.provide('inputTriggers', { registerSource: value => { source = value; return dispose } })
+  ctx.provide('sessions', {
+    subagentAddress: id => id === 'subagent' ? { parentSessionId: 'main', childSessionId: id, mode: 'continuable' } : undefined,
+  })
   ctx.provide('connection', {
     interactions: 'none',
     rpc: {
@@ -1820,6 +1934,11 @@ test('installed Cordis and Gateway let the real plugin caller resolve remote.btw
   try {
     await pluginFiber
     assert.ok(source)
+    assert.equal(source.matchSpace({ sessionId: 'main' }, '/btw').claim.token, '/btw ')
+    capture.mounted.set('subagent')
+    assert.equal(source.matchSpace({ sessionId: 'subagent' }, '/btw'), undefined)
+    assert.equal(await source.matchEnter({ sessionId: 'subagent' }, '/btw test', new AbortController().signal, { attachments: 0 }), undefined)
+    capture.mounted.set('main')
     const { claim } = await source.matchEnter({ sessionId: 'main' }, '/btw test', new AbortController().signal, { attachments: 0 })
     assert.equal((await claim.submit('test')).kind, 'success')
     assert.equal(calls.length, 1)
@@ -1829,8 +1948,12 @@ test('installed Cordis and Gateway let the real plugin caller resolve remote.btw
     assert.equal(args.agentId, 'main')
     assert.equal(args.question, 'test')
     assert.match(args.submissionId, /^[a-f0-9]{32}$/u)
+    // Open BTW tab, switch to plugin panel (mounted = undefined), then dispose pluginFiber.
+    capture.sidebarRight.openTabIn('main', 'kabxx-btw')
+    capture.mounted.set(undefined)
   } finally {
     await pluginFiber.dispose()
     await gatewayFiber.dispose()
   }
+  assert.equal(capture.sidebarRight.tabsIn('main').some(tab => tab.kind === 'kabxx-btw'), false)
 })
