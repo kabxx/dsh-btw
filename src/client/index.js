@@ -44,6 +44,10 @@ function newSubmissionId() {
     byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
+function readSessions(ctx) {
+  return typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions
+}
+
 export function makeController(ctx) {
   const sidebar = ctx.sidebarRight
   const listeners = new Set()
@@ -64,12 +68,12 @@ export function makeController(ctx) {
   let lastCardRequest = 0
   let speechCatalog
   let speechRemote
-  let sessions = ctx.sessions ?? ctx.get?.('sessions')
+  let sessions = readSessions(ctx)
   let disposed = false
   let closeQueued = false
 
   function isSubagent(id) {
-    const service = sessions ?? ctx.sessions ?? ctx.get?.('sessions')
+    const service = sessions ?? readSessions(ctx)
     return service?.subagentAddress?.(id) !== undefined
   }
 

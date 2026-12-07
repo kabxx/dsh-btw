@@ -1900,9 +1900,15 @@ test('wire keeps generation success separate from a failed archive write', () =>
 
 test('installed Cordis and Gateway let the real plugin caller resolve remote.btw', { timeout: 8000 }, async () => {
   const fromDsh = name => import(pathToFileURL(createRequire(resolve(process.env.DSH_INSTALL_DIR, 'package.json')).resolve(name)).href)
-  const [{ Context }, { TypertRegistry }, gateway] = await Promise.all([
+  const [{ Context, Service }, { TypertRegistry }, gateway] = await Promise.all([
     fromDsh('@deepseek-ai/cordis'), fromDsh('@deepseek-ai/dsh-typert-registry'), fromDsh('@deepseek-ai/dsh-api-gateway/client'),
   ])
+  class StrictSessions extends Service {
+    constructor(scope) { super(scope, 'sessions') }
+    subagentAddress(id) {
+      return id === 'subagent' ? { parentSessionId: 'main', childSessionId: id, mode: 'continuable' } : undefined
+    }
+  }
   const ctx = new Context()
   const capture = harness()
   const calls = []
@@ -1914,9 +1920,8 @@ test('installed Cordis and Gateway let the real plugin caller resolve remote.btw
   ctx.provide('slots', { inject: (_, install) => install(), register: () => dispose })
   ctx.provide('locale', { register: () => dispose, bind: () => key => key })
   ctx.provide('inputTriggers', { registerSource: value => { source = value; return dispose } })
-  ctx.provide('sessions', {
-    subagentAddress: id => id === 'subagent' ? { parentSessionId: 'main', childSessionId: id, mode: 'continuable' } : undefined,
-  })
+  const sessionsFiber = ctx.plugin(StrictSessions)
+  await sessionsFiber
   ctx.provide('connection', {
     interactions: 'none',
     rpc: {
@@ -1954,6 +1959,7 @@ test('installed Cordis and Gateway let the real plugin caller resolve remote.btw
   } finally {
     await pluginFiber.dispose()
     await gatewayFiber.dispose()
+    await sessionsFiber.dispose()
   }
   assert.equal(capture.sidebarRight.tabsIn('main').some(tab => tab.kind === 'kabxx-btw'), false)
 })
